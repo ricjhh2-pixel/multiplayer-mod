@@ -155,6 +155,412 @@ jobs:
               std::ptr::copy_nonoverlapping(s.as_ptr(), buf, n);
               n as i32
           }
+
+          // ---------------------------------------------------------------------------
+          // Pemutar langsung: audio (M4A dll) dari memori -> decode sambil jalan -> speaker (AAudio).
+          // Tidak ada file WAV sama sekali. Dipakai oleh tombol Play.
+          // ---------------------------------------------------------------------------
+          pub mod aliran {
+              use super::GALAT;
+              use std::collections::VecDeque;
+              use std::io::Cursor;
+              use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+              use std::sync::{Arc, Mutex};
+              use std::thread::JoinHandle;
+              use std::time::Duration;
+
+              use symphonia::core::audio::SampleBuffer;
+              use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+              use symphonia::core::errors::Error;
+              use symphonia::core::formats::{FormatOptions, FormatReader};
+              use symphonia::core::io::MediaSourceStream;
+              use symphonia::core::meta::MetadataOptions;
+              use symphonia::core::probe::Hint;
+
+              pub struct Aliran {
+                  ring: Mutex<VecDeque<i16>>,
+                  saluran: usize,
+                  laju: u32,
+                  selesai_decode: AtomicBool,
+                  habis: AtomicBool,
+                  berhenti: AtomicBool,
+                  volume: AtomicU32,
+                  frame_diputar: AtomicU64,
+              }
+
+              impl Aliran {
+                  /// Dipanggil thread audio: isi buffer speaker dari antrean hasil decode.
+                  pub fn isi(&self, out: &mut [i16]) {
+                      if self.berhenti.load(Relaxed) {
+                          out.iter_mut().for_each(|o| *o = 0);
+                          return;
+                      }
+                      let vol = f32::from_bits(self.volume.load(Relaxed));
+                      let mut ring = match self.ring.try_lock() {
+                          Ok(r) => r,
+                          Err(_) => {
+                              out.iter_mut().for_each(|o| *o = 0);
+                              return;
+                          }
+                      };
+                      let mut dapat = 0usize;
+                      for o in out.iter_mut() {
+                          match ring.pop_front() {
+                              Some(s) => {
+                                  *o = ((s as f32) * vol).clamp(-32768.0, 32767.0) as i16;
+                                  dapat += 1;
+                              }
+                              None => *o = 0,
+                          }
+                      }
+                      drop(ring);
+                      self.frame_diputar.fetch_add((dapat / self.saluran) as u64, Relaxed);
+                      if dapat == 0 && self.selesai_decode.load(Relaxed) {
+                          self.habis.store(true, Relaxed);
+                      }
+                  }
+              }
+
+              struct Sesi {
+                  aliran: Arc<Aliran>,
+                  stream: usize, // AAudioStream*, 0 kalau tidak ada (tes di PC)
+                  thread: Option<JoinHandle<()>>,
+              }
+
+              static SESI: Mutex<Option<Sesi>> = Mutex::new(None);
+              static VOLUME: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+
+              fn kunci_sesi() -> std::sync::MutexGuard<'static, Option<Sesi>> {
+                  SESI.lock().unwrap_or_else(|e| e.into_inner())
+              }
+
+              fn tutup_sesi() {
+                  let sesi = kunci_sesi().take();
+                  if let Some(mut s) = sesi {
+                      s.aliran.berhenti.store(true, Relaxed);
+                      backend::tutup(s.stream);
+                      if let Some(t) = s.thread.take() {
+                          let _ = t.join();
+                      }
+                  }
+              }
+
+              fn jalankan_decode(
+                  aliran: Arc<Aliran>,
+                  mut format: Box<dyn FormatReader>,
+                  mut dekoder: Box<dyn Decoder>,
+                  id_trek: u32,
+                  mut penyangga: SampleBuffer<i16>,
+              ) {
+                  let batas = aliran.laju as usize * aliran.saluran * 4; // simpan maksimal ~4 detik di antrean
+                  let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                      if aliran.berhenti.load(Relaxed) {
+                          break;
+                      }
+                      let penuh = aliran.ring.lock().map(|r| r.len() > batas).unwrap_or(false);
+                      if penuh {
+                          std::thread::sleep(Duration::from_millis(20));
+                          continue;
+                      }
+                      let paket = match format.next_packet() {
+                          Ok(p) => p,
+                          Err(_) => break, // habis atau error: anggap lagu selesai
+                      };
+                      if paket.track_id() != id_trek {
+                          continue;
+                      }
+                      match dekoder.decode(&paket) {
+                          Ok(buf) => {
+                              if (buf.capacity() as usize) > penyangga.capacity() / aliran.saluran.max(1) {
+                                  penyangga = SampleBuffer::<i16>::new(buf.capacity() as u64, *buf.spec());
+                              }
+                              penyangga.copy_interleaved_ref(buf);
+                              if let Ok(mut r) = aliran.ring.lock() {
+                                  r.extend(penyangga.samples().iter().copied());
+                              }
+                          }
+                          Err(Error::DecodeError(_)) => continue,
+                          Err(_) => break,
+                      }
+                  }));
+                  aliran.selesai_decode.store(true, Relaxed);
+              }
+
+              fn buka(data: Vec<u8>) -> Result<(), String> {
+                  tutup_sesi();
+
+                  let mss = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
+                  let probe = symphonia::default::get_probe()
+                      .format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default())
+                      .map_err(|e| format!("unknown audio format: {e}"))?;
+                  let mut format = probe.format;
+                  let (id_trek, parameter) = {
+                      let trek = format
+                          .tracks()
+                          .iter()
+                          .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                          .ok_or("no audio track")?;
+                      (trek.id, trek.codec_params.clone())
+                  };
+                  let mut dekoder = symphonia::default::get_codecs()
+                      .make(&parameter, &DecoderOptions::default())
+                      .map_err(|e| format!("unsupported codec: {e}"))?;
+
+                  // decode paket pertama dulu supaya tahu laju sampel dan jumlah saluran
+                  let (laju, saluran, penyangga, awal) = loop {
+                      let paket = format.next_packet().map_err(|e| format!("read: {e}"))?;
+                      if paket.track_id() != id_trek {
+                          continue;
+                      }
+                      match dekoder.decode(&paket) {
+                          Ok(buf) => {
+                              let spek = *buf.spec();
+                              let mut p = SampleBuffer::<i16>::new(buf.capacity() as u64, spek);
+                              p.copy_interleaved_ref(buf);
+                              let awal: Vec<i16> = p.samples().to_vec();
+                              break (spek.rate, spek.channels.count(), p, awal);
+                          }
+                          Err(Error::DecodeError(_)) => continue,
+                          Err(e) => return Err(format!("decode: {e}")),
+                      }
+                  };
+                  if saluran == 0 || saluran > 8 {
+                      return Err("unsupported channel count".into());
+                  }
+
+                  let aliran = Arc::new(Aliran {
+                      ring: Mutex::new(awal.into_iter().collect()),
+                      saluran,
+                      laju,
+                      selesai_decode: AtomicBool::new(false),
+                      habis: AtomicBool::new(false),
+                      berhenti: AtomicBool::new(false),
+                      volume: AtomicU32::new(VOLUME.load(Relaxed)),
+                      frame_diputar: AtomicU64::new(0),
+                  });
+
+                  let a2 = aliran.clone();
+                  let thread = std::thread::spawn(move || jalankan_decode(a2, format, dekoder, id_trek, penyangga));
+
+                  match backend::buka(&aliran) {
+                      Ok(stream) => {
+                          *kunci_sesi() = Some(Sesi { aliran, stream, thread: Some(thread) });
+                          Ok(())
+                      }
+                      Err(e) => {
+                          aliran.berhenti.store(true, Relaxed);
+                          let _ = thread.join();
+                          Err(e)
+                      }
+                  }
+              }
+
+              /// 0 = berhasil (lagu langsung bunyi). Gagal: pesan lewat mp_decode_error.
+              #[no_mangle]
+              pub unsafe extern "C" fn mp_stream_open(data: *const u8, len: usize) -> i32 {
+                  if data.is_null() || len == 0 {
+                      *GALAT.lock().unwrap() = "empty audio data".to_string();
+                      return -1;
+                  }
+                  let salinan = std::slice::from_raw_parts(data, len).to_vec();
+                  let pesan = match std::panic::catch_unwind(|| buka(salinan)) {
+                      Ok(Ok(())) => return 0,
+                      Ok(Err(e)) => e,
+                      Err(_) => "player crashed".to_string(),
+                  };
+                  *GALAT.lock().unwrap() = pesan;
+                  -1
+              }
+
+              /// Volume 0.0 - 1.0 (dari pengaturan volume musik game).
+              #[no_mangle]
+              pub extern "C" fn mp_stream_volume(v: f32) {
+                  let bits = v.clamp(0.0, 1.0).to_bits();
+                  VOLUME.store(bits, Relaxed);
+                  if let Ok(g) = SESI.try_lock() {
+                      if let Some(s) = g.as_ref() {
+                          s.aliran.volume.store(bits, Relaxed);
+                      }
+                  }
+              }
+
+              /// 1 kalau lagu sudah habis diputar sampai ujung.
+              #[no_mangle]
+              pub extern "C" fn mp_stream_ended() -> i32 {
+                  match SESI.try_lock() {
+                      Ok(g) => match g.as_ref() {
+                          Some(s) if s.aliran.habis.load(Relaxed) => 1,
+                          _ => 0,
+                      },
+                      Err(_) => 0,
+                  }
+              }
+
+              /// Posisi putar dalam milidetik.
+              #[no_mangle]
+              pub extern "C" fn mp_stream_position_ms() -> i64 {
+                  match SESI.try_lock() {
+                      Ok(g) => match g.as_ref() {
+                          Some(s) => (s.aliran.frame_diputar.load(Relaxed) * 1000 / s.aliran.laju.max(1) as u64) as i64,
+                          None => 0,
+                      },
+                      Err(_) => 0,
+                  }
+              }
+
+              #[cfg(test)]
+              pub fn tarik(out: &mut [i16]) -> bool {
+                  match kunci_sesi().as_ref() {
+                      Some(s) => { s.aliran.isi(out); true }
+                      None => false,
+                  }
+              }
+
+              #[no_mangle]
+              pub extern "C" fn mp_stream_close() {
+                  let _ = std::panic::catch_unwind(tutup_sesi);
+              }
+
+              #[cfg(not(target_os = "android"))]
+              mod backend {
+                  use super::Aliran;
+                  use std::sync::Arc;
+                  pub fn buka(_: &Arc<Aliran>) -> Result<usize, String> {
+                      Ok(0) // tidak ada speaker di PC; tes menarik data lewat Aliran::isi
+                  }
+                  pub fn tutup(_: usize) {}
+              }
+
+              // AAudio dimuat lewat dlopen supaya library tetap bisa dipakai (untuk tombol DL) di Android lama tanpa AAudio.
+              #[cfg(target_os = "android")]
+              mod backend {
+                  use super::Aliran;
+                  use std::ffi::{c_char, c_void, CString};
+                  use std::ptr::null_mut;
+                  use std::sync::{Arc, OnceLock};
+
+                  #[link(name = "dl")]
+                  extern "C" {
+                      fn dlopen(nama: *const c_char, flag: i32) -> *mut c_void;
+                      fn dlsym(h: *mut c_void, nama: *const c_char) -> *mut c_void;
+                  }
+
+                  type Callback = extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
+                  type FBuat = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+                  type FAtur = unsafe extern "C" fn(*mut c_void, i32);
+                  type FCallback = unsafe extern "C" fn(*mut c_void, Callback, *mut c_void);
+                  type FBuka = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+                  type FBuilder = unsafe extern "C" fn(*mut c_void) -> i32;
+                  type FStream = unsafe extern "C" fn(*mut c_void) -> i32;
+
+                  struct Api {
+                      buat: FBuat,
+                      arah: FAtur,
+                      berbagi: FAtur,
+                      laju: FAtur,
+                      saluran: FAtur,
+                      format: FAtur,
+                      callback: FCallback,
+                      buka: FBuka,
+                      hapus: FBuilder,
+                      mulai: FStream,
+                      henti: FStream,
+                      tutup: FStream,
+                      laju_nyata: FStream,
+                  }
+
+                  static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+                  unsafe fn simbol(h: *mut c_void, nama: &str) -> Result<*mut c_void, String> {
+                      let c = CString::new(nama).unwrap();
+                      let p = dlsym(h, c.as_ptr());
+                      if p.is_null() {
+                          Err(format!("AAudio function missing: {nama}"))
+                      } else {
+                          Ok(p)
+                      }
+                  }
+
+                  unsafe fn muat() -> Result<Api, String> {
+                      let nama = CString::new("libaaudio.so").unwrap();
+                      let h = dlopen(nama.as_ptr(), 2); // RTLD_NOW
+                      if h.is_null() {
+                          return Err("AAudio is not available on this device (Android 8+ needed)".into());
+                      }
+                      use std::mem::transmute;
+                      Ok(Api {
+                          buat: transmute(simbol(h, "AAudio_createStreamBuilder")?),
+                          arah: transmute(simbol(h, "AAudioStreamBuilder_setDirection")?),
+                          berbagi: transmute(simbol(h, "AAudioStreamBuilder_setSharingMode")?),
+                          laju: transmute(simbol(h, "AAudioStreamBuilder_setSampleRate")?),
+                          saluran: transmute(simbol(h, "AAudioStreamBuilder_setChannelCount")?),
+                          format: transmute(simbol(h, "AAudioStreamBuilder_setFormat")?),
+                          callback: transmute(simbol(h, "AAudioStreamBuilder_setDataCallback")?),
+                          buka: transmute(simbol(h, "AAudioStreamBuilder_openStream")?),
+                          hapus: transmute(simbol(h, "AAudioStreamBuilder_delete")?),
+                          mulai: transmute(simbol(h, "AAudioStream_requestStart")?),
+                          henti: transmute(simbol(h, "AAudioStream_requestStop")?),
+                          tutup: transmute(simbol(h, "AAudioStream_close")?),
+                          laju_nyata: transmute(simbol(h, "AAudioStream_getSampleRate")?),
+                      })
+                  }
+
+                  extern "C" fn panggil(_stream: *mut c_void, user: *mut c_void, data: *mut c_void, frames: i32) -> i32 {
+                      let a = unsafe { &*(user as *const Aliran) };
+                      let n = frames.max(0) as usize * a.saluran;
+                      let out = unsafe { std::slice::from_raw_parts_mut(data as *mut i16, n) };
+                      a.isi(out);
+                      0 // AAUDIO_CALLBACK_RESULT_CONTINUE
+                  }
+
+                  pub fn buka(a: &Arc<Aliran>) -> Result<usize, String> {
+                      unsafe {
+                          let api = API.get_or_init(|| muat()).as_ref().map_err(|e| e.clone())?;
+                          let mut b: *mut c_void = null_mut();
+                          let r = (api.buat)(&mut b);
+                          if r != 0 || b.is_null() {
+                              return Err(format!("AAudio builder error {r}"));
+                          }
+                          (api.arah)(b, 0); // OUTPUT
+                          (api.berbagi)(b, 1); // SHARED
+                          (api.laju)(b, a.laju as i32);
+                          (api.saluran)(b, a.saluran as i32);
+                          (api.format)(b, 1); // PCM_I16
+                          (api.callback)(b, panggil, Arc::as_ptr(a) as *mut c_void);
+                          let mut s: *mut c_void = null_mut();
+                          let r = (api.buka)(b, &mut s);
+                          (api.hapus)(b);
+                          if r != 0 || s.is_null() {
+                              return Err(format!("AAudio open error {r}"));
+                          }
+                          let nyata = (api.laju_nyata)(s);
+                          if nyata != a.laju as i32 {
+                              (api.tutup)(s);
+                              return Err(format!("sample rate {} not supported (device gave {nyata})", a.laju));
+                          }
+                          let r = (api.mulai)(s);
+                          if r != 0 {
+                              (api.tutup)(s);
+                              return Err(format!("AAudio start error {r}"));
+                          }
+                          Ok(s as usize)
+                      }
+                  }
+
+                  pub fn tutup(stream: usize) {
+                      if stream == 0 {
+                          return;
+                      }
+                      unsafe {
+                          if let Some(Ok(api)) = API.get() {
+                              let s = stream as *mut c_void;
+                              (api.henti)(s);
+                              (api.tutup)(s);
+                          }
+                      }
+                  }
+              }
+          }
           RUST
       - name: Siapkan Rust
         run: |
