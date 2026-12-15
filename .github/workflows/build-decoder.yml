@@ -157,30 +157,116 @@ jobs:
           }
 
           // ---------------------------------------------------------------------------
-          // Pemutar langsung: audio (M4A dll) dari memori -> decode sambil jalan -> speaker (AAudio).
-          // Tidak ada file WAV sama sekali. Dipakai oleh tombol Play.
+          // Pemutar langsung: data audio (M4A dll) masuk bertahap -> decode sambil jalan -> speaker (AAudio).
+          // Tidak ada file sama sekali, dan lagu mulai bunyi begitu potongan pertama sudah cukup.
           // ---------------------------------------------------------------------------
           pub mod aliran {
               use super::GALAT;
               use std::collections::VecDeque;
-              use std::io::Cursor;
-              use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-              use std::sync::{Arc, Mutex};
+              use std::io::{self, Read, Seek, SeekFrom};
+              use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+              use std::sync::{Arc, Condvar, Mutex, MutexGuard};
               use std::thread::JoinHandle;
               use std::time::Duration;
 
               use symphonia::core::audio::SampleBuffer;
-              use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+              use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
               use symphonia::core::errors::Error;
-              use symphonia::core::formats::{FormatOptions, FormatReader};
-              use symphonia::core::io::MediaSourceStream;
+              use symphonia::core::formats::FormatOptions;
+              use symphonia::core::io::{MediaSource, MediaSourceStream};
               use symphonia::core::meta::MetadataOptions;
               use symphonia::core::probe::Hint;
 
+              fn kunci<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+                  m.lock().unwrap_or_else(|e| e.into_inner())
+              }
+
+              // ----- sumber data yang terus bertambah -----
+
+              struct IsiSumber {
+                  data: Vec<u8>,
+                  selesai: bool,
+                  batal: bool,
+              }
+
+              struct Sumber {
+                  isi: Mutex<IsiSumber>,
+                  cv: Condvar,
+                  bisa_seek: bool, // true hanya kalau seluruh data sudah ada dari awal
+              }
+
+              struct Pembaca {
+                  s: Arc<Sumber>,
+                  pos: usize,
+              }
+
+              impl Read for Pembaca {
+                  fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                      if out.is_empty() {
+                          return Ok(0);
+                      }
+                      let mut g = kunci(&self.s.isi);
+                      loop {
+                          if g.batal {
+                              return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                          }
+                          if self.pos < g.data.len() {
+                              let n = out.len().min(g.data.len() - self.pos);
+                              out[..n].copy_from_slice(&g.data[self.pos..self.pos + n]);
+                              self.pos += n;
+                              return Ok(n);
+                          }
+                          if g.selesai {
+                              return Ok(0);
+                          }
+                          g = self.s.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                      }
+                  }
+              }
+
+              impl Seek for Pembaca {
+                  fn seek(&mut self, dari: SeekFrom) -> io::Result<u64> {
+                      let g = kunci(&self.s.isi);
+                      let panjang = g.data.len() as i64;
+                      let target = match dari {
+                          SeekFrom::Start(p) => p as i64,
+                          SeekFrom::Current(d) => self.pos as i64 + d,
+                          SeekFrom::End(d) => {
+                              if !g.selesai {
+                                  return Err(io::Error::new(io::ErrorKind::Unsupported, "end of stream not known yet"));
+                              }
+                              panjang + d
+                          }
+                      };
+                      if target < 0 || (target > panjang && !g.selesai) {
+                          return Err(io::Error::new(io::ErrorKind::Unsupported, "cannot seek there"));
+                      }
+                      self.pos = target as usize;
+                      Ok(target as u64)
+                  }
+              }
+
+              impl MediaSource for Pembaca {
+                  fn is_seekable(&self) -> bool {
+                      self.s.bisa_seek
+                  }
+                  fn byte_len(&self) -> Option<u64> {
+                      if self.s.bisa_seek {
+                          Some(kunci(&self.s.isi).data.len() as u64)
+                      } else {
+                          None
+                      }
+                  }
+              }
+
+              // ----- keadaan pemutar -----
+
               pub struct Aliran {
                   ring: Mutex<VecDeque<i16>>,
-                  saluran: usize,
-                  laju: u32,
+                  saluran: AtomicUsize, // 0 = belum diketahui
+                  laju: AtomicU32,
+                  stream: AtomicUsize, // AAudioStream*, 0 kalau tidak ada (tes di PC)
+                  status: AtomicI32,   // 0 menyiapkan, 1 sudah bunyi, -1 gagal
                   selesai_decode: AtomicBool,
                   habis: AtomicBool,
                   berhenti: AtomicBool,
@@ -214,7 +300,8 @@ jobs:
                           }
                       }
                       drop(ring);
-                      self.frame_diputar.fetch_add((dapat / self.saluran) as u64, Relaxed);
+                      let sal = self.saluran.load(Relaxed).max(1);
+                      self.frame_diputar.fetch_add((dapat / sal) as u64, Relaxed);
                       if dapat == 0 && self.selesai_decode.load(Relaxed) {
                           self.habis.store(true, Relaxed);
                       }
@@ -223,73 +310,52 @@ jobs:
 
               struct Sesi {
                   aliran: Arc<Aliran>,
-                  stream: usize, // AAudioStream*, 0 kalau tidak ada (tes di PC)
+                  sumber: Arc<Sumber>,
                   thread: Option<JoinHandle<()>>,
               }
 
               static SESI: Mutex<Option<Sesi>> = Mutex::new(None);
               static VOLUME: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
 
-              fn kunci_sesi() -> std::sync::MutexGuard<'static, Option<Sesi>> {
-                  SESI.lock().unwrap_or_else(|e| e.into_inner())
-              }
-
               fn tutup_sesi() {
-                  let sesi = kunci_sesi().take();
+                  let sesi = kunci(&SESI).take();
                   if let Some(mut s) = sesi {
                       s.aliran.berhenti.store(true, Relaxed);
-                      backend::tutup(s.stream);
+                      kunci(&s.sumber.isi).batal = true;
+                      s.sumber.cv.notify_all();
                       if let Some(t) = s.thread.take() {
                           let _ = t.join();
                       }
+                      backend::tutup(s.aliran.stream.load(Relaxed));
                   }
               }
 
-              fn jalankan_decode(
-                  aliran: Arc<Aliran>,
-                  mut format: Box<dyn FormatReader>,
-                  mut dekoder: Box<dyn Decoder>,
-                  id_trek: u32,
-                  mut penyangga: SampleBuffer<i16>,
-              ) {
-                  let batas = aliran.laju as usize * aliran.saluran * 4; // simpan maksimal ~4 detik di antrean
-                  let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-                      if aliran.berhenti.load(Relaxed) {
-                          break;
-                      }
-                      let penuh = aliran.ring.lock().map(|r| r.len() > batas).unwrap_or(false);
-                      if penuh {
-                          std::thread::sleep(Duration::from_millis(20));
-                          continue;
-                      }
-                      let paket = match format.next_packet() {
-                          Ok(p) => p,
-                          Err(_) => break, // habis atau error: anggap lagu selesai
-                      };
-                      if paket.track_id() != id_trek {
-                          continue;
-                      }
-                      match dekoder.decode(&paket) {
-                          Ok(buf) => {
-                              if (buf.capacity() as usize) > penyangga.capacity() / aliran.saluran.max(1) {
-                                  penyangga = SampleBuffer::<i16>::new(buf.capacity() as u64, *buf.spec());
-                              }
-                              penyangga.copy_interleaved_ref(buf);
-                              if let Ok(mut r) = aliran.ring.lock() {
-                                  r.extend(penyangga.samples().iter().copied());
-                              }
+              fn catat(pesan: String) {
+                  *GALAT.lock().unwrap_or_else(|e| e.into_inner()) = pesan;
+              }
+
+              // ----- thread decode -----
+
+              fn kerja(aliran: Arc<Aliran>, sumber: Arc<Sumber>) {
+                  let hasil = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| putar(&aliran, &sumber)));
+                  let pesan = match hasil {
+                      Ok(Ok(())) => None,
+                      Ok(Err(e)) => Some(e),
+                      Err(_) => Some("player crashed".to_string()),
+                  };
+                  if let Some(p) = pesan {
+                      if aliran.status.load(Relaxed) == 0 {
+                          if !aliran.berhenti.load(Relaxed) {
+                              catat(p);
                           }
-                          Err(Error::DecodeError(_)) => continue,
-                          Err(_) => break,
+                          aliran.status.store(-1, Relaxed);
                       }
-                  }));
+                  }
                   aliran.selesai_decode.store(true, Relaxed);
               }
 
-              fn buka(data: Vec<u8>) -> Result<(), String> {
-                  tutup_sesi();
-
-                  let mss = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
+              fn putar(aliran: &Arc<Aliran>, sumber: &Arc<Sumber>) -> Result<(), String> {
+                  let mss = MediaSourceStream::new(Box::new(Pembaca { s: sumber.clone(), pos: 0 }), Default::default());
                   let probe = symphonia::default::get_probe()
                       .format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default())
                       .map_err(|e| format!("unknown audio format: {e}"))?;
@@ -306,8 +372,8 @@ jobs:
                       .make(&parameter, &DecoderOptions::default())
                       .map_err(|e| format!("unsupported codec: {e}"))?;
 
-                  // decode paket pertama dulu supaya tahu laju sampel dan jumlah saluran
-                  let (laju, saluran, penyangga, awal) = loop {
+                  // paket pertama dulu supaya tahu laju sampel dan jumlah saluran
+                  let (laju, saluran, mut penyangga, awal) = loop {
                       let paket = format.next_packet().map_err(|e| format!("read: {e}"))?;
                       if paket.track_id() != id_trek {
                           continue;
@@ -327,48 +393,153 @@ jobs:
                   if saluran == 0 || saluran > 8 {
                       return Err("unsupported channel count".into());
                   }
+                  aliran.laju.store(laju, Relaxed);
+                  aliran.saluran.store(saluran, Relaxed);
+                  kunci(&aliran.ring).extend(awal);
 
+                  if aliran.berhenti.load(Relaxed) {
+                      return Ok(());
+                  }
+                  let stream = backend::buka(aliran)?;
+                  aliran.stream.store(stream, Relaxed);
+                  aliran.status.store(1, Relaxed);
+
+                  let batas = laju as usize * saluran * 4; // simpan maksimal ~4 detik di antrean
+                  loop {
+                      if aliran.berhenti.load(Relaxed) {
+                          break;
+                      }
+                      if kunci(&aliran.ring).len() > batas {
+                          std::thread::sleep(Duration::from_millis(20));
+                          continue;
+                      }
+                      let paket = match format.next_packet() {
+                          Ok(p) => p,
+                          Err(_) => break, // habis atau error: anggap lagu selesai
+                      };
+                      if paket.track_id() != id_trek {
+                          continue;
+                      }
+                      match dekoder.decode(&paket) {
+                          Ok(buf) => {
+                              if (buf.capacity() * saluran) > penyangga.capacity() {
+                                  penyangga = SampleBuffer::<i16>::new(buf.capacity() as u64, *buf.spec());
+                              }
+                              penyangga.copy_interleaved_ref(buf);
+                              kunci(&aliran.ring).extend(penyangga.samples().iter().copied());
+                          }
+                          Err(Error::DecodeError(_)) => continue,
+                          Err(_) => break,
+                      }
+                  }
+                  Ok(())
+              }
+
+              fn mulai_sesi(lengkap: Option<Vec<u8>>) {
+                  tutup_sesi();
+                  let (bisa_seek, data, selesai) = match lengkap {
+                      Some(d) => (true, d, true),
+                      None => (false, Vec::new(), false),
+                  };
+                  let sumber = Arc::new(Sumber {
+                      isi: Mutex::new(IsiSumber { data, selesai, batal: false }),
+                      cv: Condvar::new(),
+                      bisa_seek,
+                  });
                   let aliran = Arc::new(Aliran {
-                      ring: Mutex::new(awal.into_iter().collect()),
-                      saluran,
-                      laju,
+                      ring: Mutex::new(VecDeque::new()),
+                      saluran: AtomicUsize::new(0),
+                      laju: AtomicU32::new(0),
+                      stream: AtomicUsize::new(0),
+                      status: AtomicI32::new(0),
                       selesai_decode: AtomicBool::new(false),
                       habis: AtomicBool::new(false),
                       berhenti: AtomicBool::new(false),
                       volume: AtomicU32::new(VOLUME.load(Relaxed)),
                       frame_diputar: AtomicU64::new(0),
                   });
+                  let (a2, s2) = (aliran.clone(), sumber.clone());
+                  let thread = std::thread::spawn(move || kerja(a2, s2));
+                  *kunci(&SESI) = Some(Sesi { aliran, sumber, thread: Some(thread) });
+              }
 
-                  let a2 = aliran.clone();
-                  let thread = std::thread::spawn(move || jalankan_decode(a2, format, dekoder, id_trek, penyangga));
+              fn status_sesi() -> i32 {
+                  match SESI.try_lock() {
+                      Ok(g) => match g.as_ref() {
+                          Some(s) => s.aliran.status.load(Relaxed),
+                          None => -1,
+                      },
+                      Err(_) => 0,
+                  }
+              }
 
-                  match backend::buka(&aliran) {
-                      Ok(stream) => {
-                          *kunci_sesi() = Some(Sesi { aliran, stream, thread: Some(thread) });
-                          Ok(())
-                      }
-                      Err(e) => {
-                          aliran.berhenti.store(true, Relaxed);
-                          let _ = thread.join();
-                          Err(e)
+              // ----- fungsi untuk C# -----
+
+              /// Mulai sesi baru yang datanya dikirim bertahap lewat mp_stream_push. Lagu lama berhenti.
+              #[no_mangle]
+              pub extern "C" fn mp_stream_begin() -> i32 {
+                  match std::panic::catch_unwind(|| mulai_sesi(None)) {
+                      Ok(()) => 0,
+                      Err(_) => {
+                          catat("player crashed".into());
+                          -1
                       }
                   }
               }
 
-              /// 0 = berhasil (lagu langsung bunyi). Gagal: pesan lewat mp_decode_error.
+              /// Tambahkan potongan data. Boleh dipanggil dari thread unduhan.
+              #[no_mangle]
+              pub unsafe extern "C" fn mp_stream_push(data: *const u8, len: usize) -> i32 {
+                  if data.is_null() || len == 0 {
+                      return 0;
+                  }
+                  let potongan = std::slice::from_raw_parts(data, len);
+                  let sumber = match kunci(&SESI).as_ref() {
+                      Some(s) => s.sumber.clone(),
+                      None => return -1,
+                  };
+                  kunci(&sumber.isi).data.extend_from_slice(potongan);
+                  sumber.cv.notify_all();
+                  0
+              }
+
+              /// Tidak ada data lagi (unduhan selesai).
+              #[no_mangle]
+              pub extern "C" fn mp_stream_finish() {
+                  let sumber = match kunci(&SESI).as_ref() {
+                      Some(s) => s.sumber.clone(),
+                      None => return,
+                  };
+                  kunci(&sumber.isi).selesai = true;
+                  sumber.cv.notify_all();
+              }
+
+              /// 0 = masih menyiapkan, 1 = sudah bunyi, -1 = gagal (pesan lewat mp_decode_error).
+              #[no_mangle]
+              pub extern "C" fn mp_stream_status() -> i32 {
+                  status_sesi()
+              }
+
+              /// Putar data yang sudah lengkap di memori. 0 = berhasil (sudah bunyi).
               #[no_mangle]
               pub unsafe extern "C" fn mp_stream_open(data: *const u8, len: usize) -> i32 {
                   if data.is_null() || len == 0 {
-                      *GALAT.lock().unwrap() = "empty audio data".to_string();
+                      catat("empty audio data".into());
                       return -1;
                   }
                   let salinan = std::slice::from_raw_parts(data, len).to_vec();
-                  let pesan = match std::panic::catch_unwind(|| buka(salinan)) {
-                      Ok(Ok(())) => return 0,
-                      Ok(Err(e)) => e,
-                      Err(_) => "player crashed".to_string(),
-                  };
-                  *GALAT.lock().unwrap() = pesan;
+                  if std::panic::catch_unwind(|| mulai_sesi(Some(salinan))).is_err() {
+                      catat("player crashed".into());
+                      return -1;
+                  }
+                  for _ in 0..3000 {
+                      match status_sesi() {
+                          1 => return 0,
+                          -1 => return -1,
+                          _ => std::thread::sleep(Duration::from_millis(5)),
+                      }
+                  }
+                  catat("player timed out".into());
                   -1
               }
 
@@ -401,24 +572,27 @@ jobs:
               pub extern "C" fn mp_stream_position_ms() -> i64 {
                   match SESI.try_lock() {
                       Ok(g) => match g.as_ref() {
-                          Some(s) => (s.aliran.frame_diputar.load(Relaxed) * 1000 / s.aliran.laju.max(1) as u64) as i64,
+                          Some(s) => (s.aliran.frame_diputar.load(Relaxed) * 1000 / s.aliran.laju.load(Relaxed).max(1) as u64) as i64,
                           None => 0,
                       },
                       Err(_) => 0,
                   }
               }
 
-              #[cfg(test)]
-              pub fn tarik(out: &mut [i16]) -> bool {
-                  match kunci_sesi().as_ref() {
-                      Some(s) => { s.aliran.isi(out); true }
-                      None => false,
-                  }
-              }
-
               #[no_mangle]
               pub extern "C" fn mp_stream_close() {
                   let _ = std::panic::catch_unwind(tutup_sesi);
+              }
+
+              #[cfg(test)]
+              pub fn tarik(out: &mut [i16]) -> bool {
+                  match kunci(&SESI).as_ref() {
+                      Some(s) => {
+                          s.aliran.isi(out);
+                          true
+                      }
+                      None => false,
+                  }
               }
 
               #[cfg(not(target_os = "android"))]
@@ -430,7 +604,6 @@ jobs:
                   }
                   pub fn tutup(_: usize) {}
               }
-
               // AAudio dimuat lewat dlopen supaya library tetap bisa dipakai (untuk tombol DL) di Android lama tanpa AAudio.
               #[cfg(target_os = "android")]
               mod backend {
@@ -507,7 +680,7 @@ jobs:
 
                   extern "C" fn panggil(_stream: *mut c_void, user: *mut c_void, data: *mut c_void, frames: i32) -> i32 {
                       let a = unsafe { &*(user as *const Aliran) };
-                      let n = frames.max(0) as usize * a.saluran;
+                      let n = frames.max(0) as usize * a.saluran.load(std::sync::atomic::Ordering::Relaxed);
                       let out = unsafe { std::slice::from_raw_parts_mut(data as *mut i16, n) };
                       a.isi(out);
                       0 // AAUDIO_CALLBACK_RESULT_CONTINUE
@@ -523,8 +696,8 @@ jobs:
                           }
                           (api.arah)(b, 0); // OUTPUT
                           (api.berbagi)(b, 1); // SHARED
-                          (api.laju)(b, a.laju as i32);
-                          (api.saluran)(b, a.saluran as i32);
+                          (api.laju)(b, a.laju.load(std::sync::atomic::Ordering::Relaxed) as i32);
+                          (api.saluran)(b, a.saluran.load(std::sync::atomic::Ordering::Relaxed) as i32);
                           (api.format)(b, 1); // PCM_I16
                           (api.callback)(b, panggil, Arc::as_ptr(a) as *mut c_void);
                           let mut s: *mut c_void = null_mut();
@@ -534,9 +707,10 @@ jobs:
                               return Err(format!("AAudio open error {r}"));
                           }
                           let nyata = (api.laju_nyata)(s);
-                          if nyata != a.laju as i32 {
+                          let laju_diminta = a.laju.load(std::sync::atomic::Ordering::Relaxed) as i32;
+                          if nyata != laju_diminta {
                               (api.tutup)(s);
-                              return Err(format!("sample rate {} not supported (device gave {nyata})", a.laju));
+                              return Err(format!("sample rate {laju_diminta} not supported (device gave {nyata})"));
                           }
                           let r = (api.mulai)(s);
                           if r != 0 {
